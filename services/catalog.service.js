@@ -19,6 +19,75 @@ function stripUnitSuffix(sku) {
   return null;
 }
 
+/**
+ * Busca en una sede si el producto YA EXISTE, por su SKU exacto o por el SKU
+ * con sufijo de unidad (ej: "188690", "188690UND", "188690UN"...).
+ * Evita crear duplicados cuando el producto se cargó antes con sufijo.
+ *
+ * Usa el filtro `sku` de WooCommerce con varios SKUs separados por coma
+ * (una sola petición por sede). Si hay varios, prefiere: SKU exacto > con foto > más antiguo.
+ * Retorna el producto encontrado ({ id, sku, type, images, status }) o null.
+ */
+async function findExistingProductBySku(client, sku) {
+  const exact = String(sku || "").trim().toUpperCase();
+  if (!exact) return null;
+  const base = stripUnitSuffix(exact) || exact;
+  const candidates = [...new Set([exact, base, ...UNIT_SUFFIXES.map(suf => base + suf)])];
+
+  const res = await client.get("/products", {
+    params: {
+      sku: candidates.join(","),
+      status: "any",
+      per_page: 20,
+      _fields: "id,sku,type,status,images,parent_id",
+    },
+  });
+
+  const found = (res.data || []).filter(p =>
+    !(p.parent_id > 0) && candidates.includes(String(p.sku || "").trim().toUpperCase())
+  );
+  if (found.length === 0) return null;
+
+  const score = p =>
+    (String(p.sku).trim().toUpperCase() === exact ? 100 : 0) +
+    ((p.images || []).length > 0 ? 10 : 0);
+  found.sort((a, b) => score(b) - score(a) || a.id - b.id);
+
+  if (found.length > 1) {
+    console.warn(`⚠️ SKU ${exact}: ya hay ${found.length} productos duplicados (${found.map(p => `${p.id}=${p.sku}`).join(", ")}). Se usa ${found[0].id}. Revisar con find_und_duplicates.js`);
+  }
+  return found[0];
+}
+
+/**
+ * Crea el producto en la sede, o si ya existe (por SKU exacto o con sufijo de
+ * unidad) lo ACTUALIZA con los datos del formulario y le normaliza el SKU.
+ * Retorna { id, data, action: "created" | "linked" }.
+ */
+async function createOrLinkProductInSede(client, sedeCode, payload, sku) {
+  const existing = await findExistingProductBySku(client, sku);
+
+  if (!existing) {
+    const res = await client.post("/products", payload);
+    return { id: res.data.id, data: res.data, action: "created" };
+  }
+
+  const updatePayload = { ...payload };
+  // No convertir un producto variable en simple ni tocar su precio padre
+  if (existing.type !== "simple") {
+    delete updatePayload.type;
+    delete updatePayload.regular_price;
+    delete updatePayload.manage_stock;
+    delete updatePayload.stock_quantity;
+  }
+  // Si el formulario no trae fotos, conservar las que ya tiene
+  if (!updatePayload.images) delete updatePayload.images;
+
+  const res = await client.put(`/products/${existing.id}`, updatePayload);
+  console.log(`🔗 [${sedeCode}] SKU ${sku}: ya existía como id=${existing.id} (sku="${existing.sku}") → actualizado y vinculado, no se creó duplicado`);
+  return { id: existing.id, data: res.data, action: "linked" };
+}
+
 // Caché para mapeo de categorías multi-sede (Evita bloqueos de límite de API)
 const _multiSedeCatCache = {};
 
@@ -725,7 +794,11 @@ export async function updateProductInWoo(wooId, data) {
 
     // Payload para sedes no-PV001: extraer URLs de las imágenes originales (no IDs de PV001)
     const payloadOtherSedes = { ...payload };
-    if (data.images && Array.isArray(data.images) && data.images.length > 0) {
+    if (Array.isArray(data.images) && data.images.length === 0) {
+      // Galería vaciada explícitamente: limpiar también en las demás sedes,
+      // si no PV001 queda sin imagen y el resto con la vieja
+      payloadOtherSedes.images = [];
+    } else if (data.images && Array.isArray(data.images) && data.images.length > 0) {
       const otherSedeImages = data.images
         .filter(img => img)
         .map(img => {
@@ -792,6 +865,9 @@ export async function updateProductInWoo(wooId, data) {
   if (data.images && data.images.length > 0) {
     const first = data.images[0];
     updateLocal.image_url = typeof first === 'string' ? first : (first?.src || "");
+  } else if (Array.isArray(data.images)) {
+    // Galería vaciada: no dejar la URL vieja en el espejo local (el gestor seguiría mostrándola)
+    updateLocal.image_url = null;
   } else if (data.image_url) updateLocal.image_url = data.image_url;
   if (data.name) updateLocal.woo_name = data.name; 
   
@@ -919,10 +995,12 @@ export async function createProductInWoo(data) {
           payload.meta_data = [...(payload.meta_data || []), ...pumMeta];
       }
 
-      const response = await wooApi.post("/products", payload);
-      const newWooId = response.data.id;
-      
-      console.log(`✅ Producto creado en PV001: ${newWooId} - ${response.data.name}`);
+      // Crear en PV001, o vincular si ya existe (con o sin sufijo de unidad)
+      const pvResult = await createOrLinkProductInSede(wooApi, "PV001", payload, data.sku);
+      const response = { data: pvResult.data };
+      const newWooId = pvResult.id;
+
+      console.log(`✅ Producto ${pvResult.action === "created" ? "creado" : "vinculado"} en PV001: ${newWooId} - ${response.data.name}`);
 
       // ══════════════════════════════════════════════════════════════
       // CREAR EN TODAS LAS SEDES con precio/stock respectivo
@@ -969,10 +1047,10 @@ export async function createProductInWoo(data) {
               else delete sedePayload.categories; // evitar fallback por defecto si no mapea
             }
 
-            const sedeRes = await client.post("/products", sedePayload);
-            console.log(`✅ Producto creado en sede ${sedeCode}: ${sedeRes.data.id} (stock=${sStock}, price=${sPrice})`);
+            const sedeRes = await createOrLinkProductInSede(client, sedeCode, sedePayload, data.sku);
+            console.log(`✅ Producto ${sedeRes.action === "created" ? "creado" : "vinculado"} en sede ${sedeCode}: ${sedeRes.id} (stock=${sStock}, price=${sPrice})`);
             activeSedes[sedeCode] = true;
-            return { sede: sedeCode, ok: true, id: sedeRes.data.id };
+            return { sede: sedeCode, ok: true, id: sedeRes.id, action: sedeRes.action };
           } catch (err) {
             const msg = err.response?.data?.message || err.message;
             console.error(`❌ Error creando en sede ${sedeCode}:`, msg);
@@ -1035,6 +1113,7 @@ export async function createProductInWoo(data) {
       return {
           ok: true,
           data: response.data,
+          action: pvResult.action, // "created" | "linked"
           sedeResults: sedeCreateResults
       };
 
