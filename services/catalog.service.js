@@ -3,6 +3,7 @@ import supabase from "../supabaseClient.js";
 import wooApi from "./woo.service.js";
 import { getLivePriceForItem, getAllPricesForItem } from "./siesa/siesa.prices.js";
 import { getLiveStockForItem } from "./siesa/siesa.stock.js";
+import { attachActivity } from "./activity.service.js";
 
 // Sufijos de unidad que WooCommerce podría tener pegados al SKU
 const UNIT_SUFFIXES = ["UNIDAD", "UNID", "UND", "UN", "KL", "KGM", "KG", "GRM", "GR", "LTR", "LT", "ML", "MT", "CM"];
@@ -455,7 +456,8 @@ export async function getCatalogPaginated({ page = 1, pageSize = 20, search = ""
     const totalFiltered = filtered.length;
     const totalPages = Math.ceil(totalFiltered / pageSize) || 1;
     const safePage = Math.min(Math.max(1, page), totalPages);
-    const data = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+    const pageRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+    const data = await attachActivity(pageRows, sedeCode);
 
     return {
       ok: true,
