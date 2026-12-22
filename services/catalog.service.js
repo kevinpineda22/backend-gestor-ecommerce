@@ -75,7 +75,7 @@ async function findExistingProductBySku(client, sku) {
  * unidad) lo ACTUALIZA con los datos del formulario y le normaliza el SKU.
  * Retorna { id, data, action: "created" | "linked" }.
  */
-async function createOrLinkProductInSede(client, sedeCode, payload, sku) {
+async function createOrLinkProductInSede(client, sedeCode, payload, sku, { keepExistingStatus = false } = {}) {
   const existing = await findExistingProductBySku(client, sku);
 
   if (!existing) {
@@ -93,6 +93,8 @@ async function createOrLinkProductInSede(client, sedeCode, payload, sku) {
   }
   // Si el formulario no trae fotos, conservar las que ya tiene
   if (!updatePayload.images) delete updatePayload.images;
+  // Sede NO elegida al crear: si el producto ya existía ahí, no cambiar si está publicado o no
+  if (keepExistingStatus) delete updatePayload.status;
 
   const res = await client.put(`/products/${existing.id}`, updatePayload);
   console.log(`🔗 [${sedeCode}] SKU ${sku}: ya existía como id=${existing.id} (sku="${existing.sku}") → actualizado y vinculado, no se creó duplicado`);
@@ -946,10 +948,17 @@ export async function createProductInWoo(data) {
           console.warn("⚠️ Falló lectura Siesa pre-creación, usando defaults:", siesaErr.message);
       }
 
+      // ¿En qué sedes queda ACTIVO (publicado)? "todas" | ["PV001", ...]
+      // En las demás sedes el producto se crea como BORRADOR (oculto), para que luego
+      // se pueda activar desde el catálogo sin tener que crearlo de nuevo.
+      // Sin el campo (versiones anteriores del Gestor) se mantiene el comportamiento de antes: todas.
+      const activarEn = Array.isArray(data.activar_en) && data.activar_en.length > 0 ? data.activar_en.map(String) : "todas";
+      const isSelected = (code) => activarEn === "todas" || activarEn.includes(code);
+
       const payload = {
           name: data.name,
           type: 'simple',
-          status: 'publish', // Publicar por defecto
+          status: 'publish', // Se ajusta por sede según activar_en
           catalog_visibility: 'visible', // Forzar visibilidad
           sku: data.sku, 
           description: data.description || '',
@@ -1007,7 +1016,11 @@ export async function createProductInWoo(data) {
       }
 
       // Crear en PV001, o vincular si ya existe (con o sin sufijo de unidad)
-      const pvResult = await createOrLinkProductInSede(wooApi, "PV001", payload, data.sku);
+      const pvSelected = isSelected("PV001");
+      const pvResult = await createOrLinkProductInSede(
+        wooApi, "PV001", { ...payload, status: pvSelected ? "publish" : "draft" }, data.sku,
+        { keepExistingStatus: !pvSelected }
+      );
       const response = { data: pvResult.data };
       const newWooId = pvResult.id;
 
@@ -1024,8 +1037,12 @@ export async function createProductInWoo(data) {
       const sedeListaMap = {};
       (sedesConfig || []).forEach(s => { sedeListaMap[s.codigo_siesa] = s.lista_precio; });
 
-      const sedeCreateResults = [];
-      const activeSedes = { PV001: true };
+      const sedeCreateResults = [{ sede: "PV001", ok: true, id: newWooId, action: pvResult.action, activa: pvSelected }];
+      // Solo se escribe el estado de las sedes que cambian: elegidas → true; creadas como borrador → false.
+      // Si ya existía en una sede no elegida, se respeta lo que tenía.
+      const activeSedes = {};
+      if (pvSelected) activeSedes.PV001 = true;
+      else if (pvResult.action === "created") activeSedes.PV001 = false;
 
       // Crear en paralelo en las otras sedes
       const otherSedes = [...allClients.entries()].filter(([code]) => code !== "PV001");
@@ -1045,8 +1062,10 @@ export async function createProductInWoo(data) {
 
             const sPrice = sedePrice?.precio ?? initialPrice;
 
+            const selected = isSelected(sedeCode);
             const sedePayload = {
               ...payload,
+              status: selected ? "publish" : "draft",
               stock_quantity: toWooStock(sStock),
               regular_price: sPrice ? String(sPrice) : undefined
             };
@@ -1058,10 +1077,11 @@ export async function createProductInWoo(data) {
               else delete sedePayload.categories; // evitar fallback por defecto si no mapea
             }
 
-            const sedeRes = await createOrLinkProductInSede(client, sedeCode, sedePayload, data.sku);
-            console.log(`✅ Producto ${sedeRes.action === "created" ? "creado" : "vinculado"} en sede ${sedeCode}: ${sedeRes.id} (stock=${sStock}, price=${sPrice})`);
-            activeSedes[sedeCode] = true;
-            return { sede: sedeCode, ok: true, id: sedeRes.id, action: sedeRes.action };
+            const sedeRes = await createOrLinkProductInSede(client, sedeCode, sedePayload, data.sku, { keepExistingStatus: !selected });
+            console.log(`✅ Producto ${sedeRes.action === "created" ? "creado" : "vinculado"} en sede ${sedeCode}: ${sedeRes.id} (${selected ? "publicado" : "borrador"}, stock=${sStock}, price=${sPrice})`);
+            if (selected) activeSedes[sedeCode] = true;
+            else if (sedeRes.action === "created") activeSedes[sedeCode] = false;
+            return { sede: sedeCode, ok: true, id: sedeRes.id, action: sedeRes.action, activa: selected };
           } catch (err) {
             const msg = err.response?.data?.message || err.message;
             console.error(`❌ Error creando en sede ${sedeCode}:`, msg);
@@ -1089,16 +1109,15 @@ export async function createProductInWoo(data) {
           tagNames = response.data.tags.map(t => t.name).join(", ");
       }
 
-      // Merge active_sedes: sede que hizo la creación + todas las que crearon ok
-      const creatingSede = data.sede || "PV001";
-      activeSedes[creatingSede] = true;
+      // Merge active_sedes con lo que ya había registrado
+      const mergedSedes = { ...(existing?.active_sedes || {}), ...activeSedes };
+      const anyActive = Object.values(mergedSedes).some(v => v === true);
 
       if (existing) {
-          const mergedSedes = { ...(existing.active_sedes || {}), ...activeSedes };
           await supabase.from("ecommerce_products").update({
               woo_product_id: newWooId,
-              woo_status: 'publish',
-              ecommerce_active: true,
+              woo_status: anyActive ? 'publish' : 'draft',
+              ecommerce_active: anyActive,
               active_sedes: mergedSedes,
               last_sync: new Date(),
               image_url: data.image_url || existing.image_url,
@@ -1109,9 +1128,9 @@ export async function createProductInWoo(data) {
           await supabase.from("ecommerce_products").insert({
               item: data.sku,
               woo_product_id: newWooId,
-              woo_status: 'publish',
-              ecommerce_active: true,
-              active_sedes: activeSedes,
+              woo_status: anyActive ? 'publish' : 'draft',
+              ecommerce_active: anyActive,
+              active_sedes: mergedSedes,
               last_sync: new Date(),
               image_url: data.image_url,
               woo_category_names: catNames,
@@ -1125,6 +1144,7 @@ export async function createProductInWoo(data) {
           ok: true,
           data: response.data,
           action: pvResult.action, // "created" | "linked"
+          active_sedes: mergedSedes,
           sedeResults: sedeCreateResults
       };
 
