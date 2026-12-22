@@ -218,8 +218,10 @@ export async function createNewProduct(req, res) {
     const result = await catalogService.createProductInWoo(req.body);
     return res.json(result);
   } catch (err) {
-    console.error("createProduct error:", err);
-    return res.status(500).json({ ok: false, message: err.message });
+    console.error("createProduct error:", err.response?.data || err.message);
+    // err.userMessage trae el motivo real de WooCommerce (SKU duplicado, imagen, etc.)
+    const status = err.response?.status >= 400 && err.response?.status < 500 ? 400 : 500;
+    return res.status(status).json({ ok: false, message: err.userMessage || err.message, code: err.response?.data?.code || null });
   }
 }
 

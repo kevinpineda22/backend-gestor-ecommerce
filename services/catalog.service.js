@@ -8,6 +8,17 @@ import { attachActivity } from "./activity.service.js";
 // Sufijos de unidad que WooCommerce podría tener pegados al SKU
 const UNIT_SUFFIXES = ["UNIDAD", "UNID", "UND", "UN", "KL", "KGM", "KG", "GRM", "GR", "LTR", "LT", "ML", "MT", "CM"];
 
+/**
+ * WooCommerce solo acepta stock_quantity ENTERO. SIESA devuelve decimales en
+ * pesables (kilos) y puede devolver negativos (más vendido en POS que existencia).
+ * Ej: disponible -26.27 → 0 ; 12.8 kg → 12.
+ */
+function toWooStock(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n);
+}
+
 function stripUnitSuffix(sku) {
   const s = String(sku).trim().toUpperCase();
   for (const suf of UNIT_SUFFIXES) {
@@ -697,7 +708,7 @@ export async function updateProductInWoo(wooId, data) {
   }
   
   if (data.stock_quantity !== undefined) {
-    payload.stock_quantity = data.stock_quantity;
+    payload.stock_quantity = toWooStock(data.stock_quantity);
     payload.manage_stock = true;
   }
 
@@ -945,7 +956,7 @@ export async function createProductInWoo(data) {
           short_description: data.short_description || '',
           manage_stock: true,
           // Si el stock es 0, Woo lo oculta por defecto en muchas configs.
-          stock_quantity: initialStock, 
+          stock_quantity: toWooStock(initialStock), 
           regular_price: initialPrice ? String(initialPrice) : undefined
       };
 
@@ -1036,7 +1047,7 @@ export async function createProductInWoo(data) {
 
             const sedePayload = {
               ...payload,
-              stock_quantity: sStock,
+              stock_quantity: toWooStock(sStock),
               regular_price: sPrice ? String(sPrice) : undefined
             };
 
@@ -1118,10 +1129,41 @@ export async function createProductInWoo(data) {
       };
 
   } catch (error) {
-      console.error("Error creando producto en Woo:", error.response?.data || error.message);
-      // Si el error es "SKU ya existe", podríamos intentar recuperar ese ID y vincularlo
+      const woo = error.response?.data;
+      console.error("Error creando producto en Woo:", woo || error.message);
+      // Mensaje legible para el Gestor (antes solo llegaba "Request failed with status code 400")
+      error.userMessage = await explainWooCreateError(error, data.sku);
       throw error;
   }
+}
+
+/**
+ * Traduce el error de WooCommerce al crear en PV001 a un mensaje entendible.
+ * Caso frecuente: SKU duplicado porque el producto está en la PAPELERA
+ * (findExistingProductBySku usa status "any", que en WooCommerce no incluye "trash").
+ */
+async function explainWooCreateError(error, sku) {
+  const woo = error.response?.data;
+  if (!woo) return error.message;
+  const base = `WooCommerce (PV001): ${woo.message || "error desconocido"}${woo.code ? ` [${woo.code}]` : ""}`;
+
+  if (woo.code === "product_invalid_sku" || /sku/i.test(woo.message || "")) {
+    try {
+      const res = await wooApi.get("/products", {
+        params: { sku: String(sku).trim(), status: "trash", per_page: 5, _fields: "id,sku,name" },
+      });
+      const trashed = res.data || [];
+      if (trashed.length > 0) {
+        return `El SKU ${sku} ya existe en la PAPELERA de WooCommerce (PV001, id ${trashed.map(p => p.id).join(", ")}). ` +
+          `Restáuralo desde Productos → Papelera, o elimínalo definitivamente, y vuelve a intentar.`;
+      }
+    } catch { /* si falla el diagnóstico, se devuelve el mensaje de Woo */ }
+    return `${base}. El SKU ${sku} ya lo usa otro producto o una variación en WooCommerce.`;
+  }
+  if (woo.code === "woocommerce_product_image_upload_error" || /imagen|image/i.test(woo.message || "")) {
+    return `${base}. WooCommerce no pudo descargar la imagen: prueba quitar la foto, crear el producto y agregarla después.`;
+  }
+  return base;
 }
 
 export async function toggleCatalogItem({ item, active, sedeCode = "PV001" }) {
