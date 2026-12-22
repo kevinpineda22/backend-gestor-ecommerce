@@ -25,14 +25,32 @@ export const siesaApi = axios.create({
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function executeSiesaQuery({ descripcion, parametros }, page = 1) {
+// Rutas de Connekta:
+//   - Consultas ESTÁNDAR  → /api/siesa/v3/ejecutarconsultaestandar (ej: API_v2_ItemsPrecios)
+//   - Consultas DINÁMICAS → /api/connekta/v3/ejecutarconsulta      (las creadas en "Apis Dinámicas Siesa")
+const SIESA_PATHS = {
+  estandar: "/api/siesa/v3/ejecutarconsultaestandar",
+  dinamica: "/api/connekta/v3/ejecutarconsulta",
+};
+
+// Llave opcional SOLO para consultas dinámicas. Si CONNEKTA_DYN_KEY/CONNEKTA_DYN_TOKEN
+// no están en el .env, se usa la llave general (CONNEKTA_KEY/CONNEKTA_TOKEN).
+const DYN_HEADERS =
+  process.env.CONNEKTA_DYN_KEY && process.env.CONNEKTA_DYN_TOKEN
+    ? { conniKey: process.env.CONNEKTA_DYN_KEY, conniToken: process.env.CONNEKTA_DYN_TOKEN }
+    : null;
+
+export async function executeSiesaQuery({ descripcion, parametros, tipo = "estandar" }, page = 1) {
+  const path = SIESA_PATHS[tipo] || SIESA_PATHS.estandar;
+  const extraHeaders = tipo === "dinamica" && DYN_HEADERS ? DYN_HEADERS : undefined;
   let attempt = 0;
   // Aumentamos intentos para sobrevivir al bloqueo 429
   const maxAttempts = 5;
   
   while (attempt < maxAttempts) {
     try {
-      const res = await siesaApi.get("/api/siesa/v3/ejecutarconsultaestandar", {
+      const res = await siesaApi.get(path, {
+        headers: extraHeaders,
         params: {
           idCompania: "7375",
           descripcion,

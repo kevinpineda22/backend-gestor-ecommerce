@@ -283,7 +283,12 @@ class Merkahorro_Bridge_Discount_Sync {
                 $rule_id = $existing_map[$rule['title']];
                 unset($wdr_data['created_on']);
                 unset($wdr_data['created_by']);
-                unset($wdr_data['advanced_discount_message']);
+                // Por defecto no se toca la barra de una regla existente (se conserva lo que
+                // se haya ajustado en FlyCart). Excepción: Ventas POS (prioridad 7), cuya barra
+                // "Oferta del día" la define siempre el Gestor.
+                if (intval($rule['priority'] ?? 0) !== 7) {
+                    unset($wdr_data['advanced_discount_message']);
+                }
                 $wpdb->update($table, $wdr_data, array('id' => $rule_id));
                 $updated++;
             } else {

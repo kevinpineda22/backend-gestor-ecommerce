@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Merkahorro EcomManager Bridge
  * Description: Integración segura entre el Gestor Ecommerce (Supabase API) y WooCommerce. Gestiona banners, tiles y sincronización de descuentos.
- * Version: 2.1
+ * Version: 2.2
  * Author: Equipo Desarrollo
  * Text Domain: merkahorro-bridge
  *
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit; // Exit if accessed directly
 }
 
-define('MERKAHORRO_BRIDGE_VERSION', '2.1');
+define('MERKAHORRO_BRIDGE_VERSION', '2.2');
 define('MERKAHORRO_BRIDGE_PATH', plugin_dir_path(__FILE__));
 define('MERKAHORRO_BRIDGE_URL', plugin_dir_url(__FILE__));
 

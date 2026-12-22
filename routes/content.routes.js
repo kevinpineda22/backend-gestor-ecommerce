@@ -1,5 +1,6 @@
 import express from 'express';
 import * as contentService from '../services/content.service.js';
+import { getSiesaDiscountProposals } from '../services/siesa/siesa.promos.js';
 
 const router = express.Router();
 
@@ -54,6 +55,41 @@ router.get('/discounts', async (req, res) => {
         res.json(result);
     } catch (err) {
         res.status(500).json({ ok: false, message: err.message });
+    }
+});
+
+// GET /api/content/discounts/siesa-preview
+// Consulta promociones/descuentos en SIESA (expandiendo portafolios) y devuelve
+// PROPUESTAS de reglas. No guarda nada: el front crea solo las que se confirmen.
+// Debe ir ANTES de /discounts/:id para que "siesa-preview" no se tome como id.
+router.get('/discounts/siesa-preview', async (req, res) => {
+    try {
+        const result = await getSiesaDiscountProposals({
+            includeExpired: req.query.includeExpired === 'true',
+            includeInactive: req.query.includeInactive === 'true',
+        });
+        res.json(result);
+    } catch (err) {
+        // No imprimir el error completo: incluye los headers con conniKey/conniToken
+        console.error('Error siesa-preview:', err.response?.status || '', err.response?.data?.detalle || err.message);
+        res.status(500).json({ ok: false, message: (typeof err.response?.data?.detalle === 'string' ? err.response.data.detalle : null) || err.message });
+    }
+});
+
+// POST /api/content/discounts/siesa-expand  { keys: [...], includeExpired }
+// Expande los portafolios SOLO de las propuestas seleccionadas y las devuelve completas.
+router.post('/discounts/siesa-expand', async (req, res) => {
+    try {
+        const keys = Array.isArray(req.body?.keys) ? req.body.keys.map(String) : [];
+        if (keys.length === 0) return res.status(400).json({ ok: false, message: 'No se enviaron promociones a expandir' });
+        const result = await getSiesaDiscountProposals({
+            includeExpired: req.body?.includeExpired === true,
+            expandKeys: keys,
+        });
+        res.json(result);
+    } catch (err) {
+        console.error('Error siesa-expand:', err.response?.status || '', err.response?.data?.detalle || err.message);
+        res.status(500).json({ ok: false, message: (typeof err.response?.data?.detalle === 'string' ? err.response.data.detalle : null) || err.message });
     }
 });
 
