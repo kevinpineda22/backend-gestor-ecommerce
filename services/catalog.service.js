@@ -910,6 +910,148 @@ export async function updateProductInWoo(wooId, data) {
   return { ok: true };
 }
 
+// ══════════════════════════════════════════════════════════════
+// PRODUCTOS POR PESO (fruver, carnes): Kg y 500g
+// Mismo modelo que los pesables existentes (ej: TOMATE DE ARBOL OFERTA 188441):
+//   producto VARIABLE + atributo global "Unidad de medida (Aproximado)"
+//   (pa_unidad-de-medida-aproximado), términos slug "kg" (Kg) y "lb" (500g)
+//   variación Kg   → SKU {item}KL, precio SIESA del kilo,  inventario en kilos
+//   variación 500g → SKU {item}LB, mitad del precio del kilo, el doble de inventario
+// ══════════════════════════════════════════════════════════════
+const WEIGHT_ATTR_SLUG = "pa_unidad-de-medida-aproximado";
+const KG_UNITS = ["KL", "KG", "KGM"];
+const UND_UNITS = ["UND", "UN", "UNID", "UNIDAD"];
+const _weightAttrCache = new Map(); // sedeCode → { id, kgName, lbName, time }
+
+/** ¿SIESA vende este ítem por kilo? → { pesable, kgPrice, unidades } */
+export async function getSiesaWeightInfo({ item, lista = "P01" }) {
+  const all = (await getAllPricesForItem({ item: String(item), sedeLista: lista }).catch(() => null)) || {};
+  const unidades = Object.keys(all);
+  const kgUnit = unidades.find(u => KG_UNITS.includes(u.toUpperCase()));
+  const hasUnd = unidades.some(u => UND_UNITS.includes(u.toUpperCase()));
+  return {
+    pesable: !!kgUnit && !hasUnd,
+    kgPrice: kgUnit ? Number(all[kgUnit]?.precio) || null : null,
+    unidades,
+  };
+}
+
+/** Atributo "Unidad de medida (Aproximado)" y sus términos Kg / 500g en una tienda. */
+async function getWeightAttribute(client, sedeCode) {
+  const cached = _weightAttrCache.get(sedeCode);
+  if (cached && Date.now() - cached.time < 60 * 60 * 1000) return cached;
+  const attrs = (await client.get("/products/attributes")).data || [];
+  const attr = attrs.find(a => a.slug === WEIGHT_ATTR_SLUG || `pa_${a.slug}` === WEIGHT_ATTR_SLUG);
+  if (!attr) throw new Error(`La tienda ${sedeCode} no tiene el atributo "Unidad de medida (Aproximado)"`);
+  const terms = (await client.get(`/products/attributes/${attr.id}/terms`, { params: { per_page: 100 } })).data || [];
+  const kg = terms.find(t => t.slug === "kg");
+  const lb = terms.find(t => t.slug === "lb");
+  if (!kg || !lb) throw new Error(`En ${sedeCode} faltan los términos Kg / 500g del atributo de unidad de medida`);
+  const info = { id: attr.id, kgName: kg.name, lbName: lb.name, time: Date.now() };
+  _weightAttrCache.set(sedeCode, info);
+  return info;
+}
+
+/**
+ * Deja un producto (simple o variable) como pesable en UNA tienda: lo vuelve variable con
+ * el atributo de unidad de medida y crea/actualiza las variaciones Kg ({item}KL) y 500g ({item}LB).
+ * No toca nombre, fotos, categorías ni estado (publicado/borrador).
+ */
+async function ensureWeighedProduct(client, sedeCode, productId, item, { kgPrice, kgStock }) {
+  const sku = String(item).trim();
+  const attr = await getWeightAttribute(client, sedeCode);
+  const product = (await client.get(`/products/${productId}`)).data;
+
+  // Precio del kilo: SIESA; si no hay, el precio que ya tenía el producto
+  const priceKg = Number(kgPrice) > 0 ? Math.round(Number(kgPrice)) : Math.round(Number(product.regular_price || product.price) || 0);
+  if (!(priceKg > 0)) throw new Error(`Sin precio por kilo para ${sku} en ${sedeCode}`);
+
+  // 1) Padre: variable + atributo (conservando otros atributos que tenga)
+  const otherAttrs = (product.attributes || [])
+    .filter(a => a.id !== attr.id)
+    .map(a => ({ id: a.id, name: a.id ? undefined : a.name, options: a.options, visible: a.visible, variation: a.variation }));
+  await client.put(`/products/${productId}`, {
+    type: "variable",
+    manage_stock: false,
+    regular_price: "",
+    sale_price: "",
+    attributes: [...otherAttrs, { id: attr.id, visible: true, variation: true, options: [attr.kgName, attr.lbName] }],
+    default_attributes: [{ id: attr.id, option: attr.kgName }],
+  });
+
+  // 2) Variaciones Kg y 500g
+  const existing = (await client.get(`/products/${productId}/variations`, { params: { per_page: 100 } })).data || [];
+  const bySku = (suffixes) => existing.find(v => suffixes.some(suf => String(v.sku || "").toUpperCase() === `${sku}${suf}`.toUpperCase()));
+  const kgVar = bySku(["KL", "KG"]);
+  const lbVar = bySku(["LB"]);
+
+  const kgData = {
+    regular_price: String(priceKg),
+    manage_stock: true,
+    stock_quantity: toWooStock(kgStock),
+    attributes: [{ id: attr.id, option: attr.kgName }],
+  };
+  const lbData = {
+    regular_price: String(Math.round(priceKg / 2)),
+    manage_stock: true,
+    stock_quantity: toWooStock(Number(kgStock) * 2),
+    attributes: [{ id: attr.id, option: attr.lbName }],
+  };
+
+  const batch = { create: [], update: [] };
+  if (kgVar) batch.update.push({ id: kgVar.id, ...kgData }); else batch.create.push({ sku: `${sku}KL`, ...kgData });
+  if (lbVar) batch.update.push({ id: lbVar.id, ...lbData }); else batch.create.push({ sku: `${sku}LB`, ...lbData });
+  const res = (await client.post(`/products/${productId}/variations/batch`, batch)).data || {};
+  const errors = [...(res.create || []), ...(res.update || [])].filter(v => v?.error).map(v => v.error.message);
+  if (errors.length) throw new Error(errors.join(" | "));
+
+  console.log(`⚖️ ${sku} pesable en ${sedeCode} (woo_id=${productId}): Kg $${priceKg} / 500g $${Math.round(priceKg / 2)}, stock ${toWooStock(kgStock)} kg`);
+  return { kgPrice: priceKg, lbPrice: Math.round(priceKg / 2), stockKg: toWooStock(kgStock) };
+}
+
+/** Precio del kilo e inventario (kg) de SIESA para una sede. */
+async function getSiesaKgData(item, sedeCode, lista) {
+  const [info, stock] = await Promise.all([
+    getSiesaWeightInfo({ item, lista }),
+    getLiveStockForItem({ item, sede: sedeCode }).catch(() => null),
+  ]);
+  const kgStock = stock?.disponible ?? stock?.existencia ?? 0;
+  return { kgPrice: info.kgPrice, kgStock };
+}
+
+/**
+ * Convierte un producto YA creado (simple, por unidad) a pesable Kg / 500g en TODAS
+ * las tiendas donde exista. Conserva nombre, fotos, categorías y si está publicado o no.
+ */
+export async function convertProductToWeight(item) {
+  const sku = String(item).trim();
+  const clients = await getAllSedeWooClients();
+  const { data: sedesConfig } = await supabase.from("wc_sedes").select("codigo_siesa, lista_precio").eq("activa", true);
+  const listaMap = Object.fromEntries((sedesConfig || []).map(s => [s.codigo_siesa, s.lista_precio]));
+
+  const results = await Promise.all([...clients.entries()].map(async ([sedeCode, client]) => {
+    try {
+      const existing = await findExistingProductBySku(client, sku);
+      if (!existing) return { sede: sedeCode, ok: true, skipped: true, reason: "No existe en esta tienda" };
+      const kg = await getSiesaKgData(sku, sedeCode, listaMap[sedeCode] || (sedeCode === "PV001" ? "P01" : "GRAL"));
+      const r = await ensureWeighedProduct(client, sedeCode, existing.id, sku, kg);
+      return { sede: sedeCode, ok: true, ...r };
+    } catch (err) {
+      const msg = err.response?.data?.message || err.message;
+      console.error(`❌ Convertir a peso ${sku} en ${sedeCode}:`, msg);
+      return { sede: sedeCode, ok: false, reason: msg };
+    }
+  }));
+
+  invalidateCatalogCache();
+  const failed = results.filter(r => !r.ok);
+  return {
+    ok: results.some(r => r.ok && !r.skipped),
+    results,
+    message: failed.length ? `No se pudo convertir en: ${failed.map(f => `${f.sede} (${f.reason})`).join("; ")}` : undefined,
+  };
+}
+
 export async function createProductInWoo(data) {
   // data: { name, sku, description, price, image_url, categories, tags, brands }
   try {
@@ -1024,6 +1166,18 @@ export async function createProductInWoo(data) {
       const response = { data: pvResult.data };
       const newWooId = pvResult.id;
 
+      // Venta por peso (Kg y 500g): "peso" | "unidad". Sin el campo → por unidad, como antes.
+      const porPeso = data.venta === "peso";
+      const weightErrors = [];
+      if (porPeso) {
+        try {
+          const kg = await getSiesaKgData(data.sku, "PV001", data.lista || "P01");
+          await ensureWeighedProduct(wooApi, "PV001", newWooId, data.sku, kg);
+        } catch (err) {
+          weightErrors.push(`PV001: ${err.response?.data?.message || err.message}`);
+        }
+      }
+
       console.log(`✅ Producto ${pvResult.action === "created" ? "creado" : "vinculado"} en PV001: ${newWooId} - ${response.data.name}`);
 
       // ══════════════════════════════════════════════════════════════
@@ -1078,6 +1232,13 @@ export async function createProductInWoo(data) {
             }
 
             const sedeRes = await createOrLinkProductInSede(client, sedeCode, sedePayload, data.sku, { keepExistingStatus: !selected });
+            if (porPeso) {
+              try {
+                await ensureWeighedProduct(client, sedeCode, sedeRes.id, data.sku, await getSiesaKgData(data.sku, sedeCode, lista));
+              } catch (err) {
+                weightErrors.push(`${sedeCode}: ${err.response?.data?.message || err.message}`);
+              }
+            }
             console.log(`✅ Producto ${sedeRes.action === "created" ? "creado" : "vinculado"} en sede ${sedeCode}: ${sedeRes.id} (${selected ? "publicado" : "borrador"}, stock=${sStock}, price=${sPrice})`);
             if (selected) activeSedes[sedeCode] = true;
             else if (sedeRes.action === "created") activeSedes[sedeCode] = false;
@@ -1145,6 +1306,8 @@ export async function createProductInWoo(data) {
           data: response.data,
           action: pvResult.action, // "created" | "linked"
           active_sedes: mergedSedes,
+          venta: porPeso ? "peso" : "unidad",
+          weight_errors: weightErrors,
           sedeResults: sedeCreateResults
       };
 
@@ -1186,7 +1349,74 @@ async function explainWooCreateError(error, sku) {
   return base;
 }
 
-export async function toggleCatalogItem({ item, active, sedeCode = "PV001" }) {
+/**
+ * Publica u oculta (draft) un producto en el WooCommerce de UNA sede, buscándolo por SKU.
+ * → { ok, found, id }  (found=false si el producto no existe en esa tienda)
+ */
+async function setProductStatusInSede(client, sedeCode, sku, active) {
+  let productId = null;
+  try {
+    const searchRes = await client.get("/products", { params: { sku } });
+    if (searchRes.data.length > 0) productId = searchRes.data[0].id;
+  } catch (err) {
+    console.error(`Error buscando SKU ${sku} en sede ${sedeCode}:`, err.message);
+    return { ok: false, found: false, id: null, error: err.message };
+  }
+  if (!productId) return { ok: true, found: false, id: null };
+  try {
+    await client.put(`/products/${productId}`, { status: active ? "publish" : "draft" });
+    console.log(`✅ Producto ${sku} → ${active ? 'publish' : 'draft'} en sede ${sedeCode} (woo_id=${productId})`);
+    return { ok: true, found: true, id: productId };
+  } catch (err) {
+    console.error(`Error al toglear producto en sede ${sedeCode}:`, err.message);
+    return { ok: false, found: true, id: productId, error: err.message };
+  }
+}
+
+/**
+ * Activa/desactiva un producto en TODAS las sedes con WooCommerce configurado.
+ * Sedes donde el producto no existe: se marcan con el estado pedido solo si es desactivar
+ * (no está visible allá de todas formas). Sedes donde falla: no se tocan y se reportan.
+ */
+async function toggleCatalogItemAllSedes({ sku, active, ecommerce }) {
+  const clients = await getAllSedeWooClients();
+  const results = await Promise.all(
+    [...clients.entries()].map(async ([sedeCode, client]) => ({ sede: sedeCode, ...(await setProductStatusInSede(client, sedeCode, sku, active)) }))
+  );
+
+  const currentActiveSedes = { ...(ecommerce?.active_sedes || {}) };
+  for (const r of results) {
+    if (!r.ok) continue;
+    if (r.found || !active) currentActiveSedes[r.sede] = active;
+  }
+  const anySedeActive = Object.values(currentActiveSedes).some(v => v === true);
+  const pvId = results.find(r => r.sede === "PV001" && r.id)?.id || ecommerce?.woo_product_id || null;
+
+  const row = {
+    woo_status: anySedeActive ? "publish" : "draft",
+    ecommerce_active: anySedeActive,
+    active_sedes: currentActiveSedes,
+    last_sync: new Date(),
+  };
+  if (!ecommerce) await supabase.from("ecommerce_products").upsert({ item: sku, woo_product_id: pvId, ...row });
+  else await supabase.from("ecommerce_products").update(row).eq("item", sku);
+
+  invalidateCatalogCache();
+
+  const failed = results.filter(r => !r.ok).map(r => r.sede);
+  return {
+    ok: true,
+    created: false,
+    woo_product_id: pvId,
+    active,
+    active_sedes: currentActiveSedes,
+    wooSyncOk: failed.length === 0,
+    sedeResults: results.map(({ sede, ok, found, error }) => ({ sede, ok, found, error })),
+    message: failed.length ? `No se pudo actualizar en: ${failed.join(", ")}` : undefined,
+  };
+}
+
+export async function toggleCatalogItem({ item, active, sedeCode = "PV001", allSedes = false }) {
   const sku = String(item);
 
   // 1. Buscar en ecommerce_products
@@ -1199,6 +1429,8 @@ export async function toggleCatalogItem({ item, active, sedeCode = "PV001" }) {
   if (ecommerceError) {
     return { ok: false, message: "Error leyendo ecommerce_products", error: ecommerceError };
   }
+
+  if (allSedes) return toggleCatalogItemAllSedes({ sku, active, ecommerce });
 
   // Obtener cliente WooCommerce de la sede destino (null si no hay credenciales)
   const sedeWooClient = await getWooClientForSede(sedeCode);

@@ -41,7 +41,7 @@ export async function listCatalog(req, res) {
  * Activar / desactivar producto en ecommerce
  */
 export async function toggleItem(req, res) {
-  const { item, active, sede } = req.body;
+  const { item, active, sede, todas } = req.body;
 
   if (!item || typeof active !== "boolean") {
     return res.status(400).json({
@@ -50,7 +50,8 @@ export async function toggleItem(req, res) {
     });
   }
 
-  const result = await catalogService.toggleCatalogItem({ item, active, sedeCode: sede || "PV001" });
+  // todas=true → aplica el cambio en todas las sedes (ej: desactivar en todas)
+  const result = await catalogService.toggleCatalogItem({ item, active, sedeCode: sede || "PV001", allSedes: todas === true });
 
   if (!result.ok) {
     return res.status(500).json(result);
@@ -279,5 +280,30 @@ export async function priceDiffReport(req, res) {
       message: "Error generando reporte de diferencias",
       error: err.message
     });
+  }
+}
+
+/**
+ * ¿SIESA vende este ítem por kilo? (para preseleccionar "Se vende por: Peso" al crear)
+ */
+export async function siesaWeightInfo(req, res) {
+  try {
+    const info = await catalogService.getSiesaWeightInfo({ item: req.params.item, lista: req.query.lista || "P01" });
+    return res.json({ ok: true, ...info });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: err.message });
+  }
+}
+
+/**
+ * Convierte un producto ya creado (por unidad) a pesable Kg / 500g en todas las sedes.
+ */
+export async function convertToWeight(req, res) {
+  try {
+    const result = await catalogService.convertProductToWeight(req.params.item);
+    return res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    console.error("convertToWeight error:", err.response?.data || err.message);
+    return res.status(500).json({ ok: false, message: err.response?.data?.message || err.message });
   }
 }
