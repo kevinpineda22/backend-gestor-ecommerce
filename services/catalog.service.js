@@ -914,7 +914,8 @@ export async function updateProductInWoo(wooId, data) {
 // PRODUCTOS POR PESO (fruver, carnes): Kg y 500g
 // Mismo modelo que los pesables existentes (ej: TOMATE DE ARBOL OFERTA 188441):
 //   producto VARIABLE + atributo global "Unidad de medida (Aproximado)"
-//   (pa_unidad-de-medida-aproximado), términos slug "kg" (Kg) y "lb" (500g)
+//   (pa_unidad-de-medida-aproximado). Los términos NO son iguales en todas las tiendas:
+//   Copacabana: "Kg" (slug kg) y "500g" (slug lb) · Girardota/Barbosa/Villahermosa: "Kg" (slug kl) y "500gr" (slug lb)
 //   variación Kg   → SKU {item}KL, precio SIESA del kilo,  inventario en kilos
 //   variación 500g → SKU {item}LB, mitad del precio del kilo, el doble de inventario
 // ══════════════════════════════════════════════════════════════
@@ -944,8 +945,11 @@ async function getWeightAttribute(client, sedeCode) {
   const attr = attrs.find(a => a.slug === WEIGHT_ATTR_SLUG || `pa_${a.slug}` === WEIGHT_ATTR_SLUG);
   if (!attr) throw new Error(`La tienda ${sedeCode} no tiene el atributo "Unidad de medida (Aproximado)"`);
   const terms = (await client.get(`/products/attributes/${attr.id}/terms`, { params: { per_page: 100 } })).data || [];
-  const kg = terms.find(t => t.slug === "kg");
-  const lb = terms.find(t => t.slug === "lb");
+  const norm = (v) => String(v || "").toLowerCase().replace(/\s+/g, "");
+  const kg = terms.find(t => ["kg", "kl", "kilo", "kilogramo"].includes(norm(t.slug)))
+    || terms.find(t => ["kg", "kilo", "kilogramo"].includes(norm(t.name)));
+  const lb = terms.find(t => ["lb", "libra", "500g", "500gr"].includes(norm(t.slug)))
+    || terms.find(t => ["500g", "500gr", "libra", "lb"].includes(norm(t.name)));
   if (!kg || !lb) throw new Error(`En ${sedeCode} faltan los términos Kg / 500g del atributo de unidad de medida`);
   const info = { id: attr.id, kgName: kg.name, lbName: lb.name, time: Date.now() };
   _weightAttrCache.set(sedeCode, info);
